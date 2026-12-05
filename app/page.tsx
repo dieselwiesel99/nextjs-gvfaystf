@@ -1,7 +1,7 @@
 'use client';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 
-type Store = 'Hofer' | 'Lidl' | 'Spar' | 'Sonstige';
+type Store = 'Hofer' | 'Lidl' | 'Spar' | 'Penny' | 'Sonstige';
 
 interface ShoppingItem {
   id: number;
@@ -10,60 +10,123 @@ interface ShoppingItem {
   price: number;
   store: Store;
   checked: boolean;
+  updated?: number;   // wann zuletzt geändert (für den Abgleich iPhone <-> iPad)
+  deleted?: boolean;  // gelöscht (wird gemerkt, damit es am anderen Gerät auch verschwindet)
 }
 
-const STORES: Store[] = ['Hofer', 'Lidl', 'Spar', 'Sonstige'];
+const STORES: Store[] = ['Hofer', 'Lidl', 'Spar', 'Penny', 'Sonstige'];
 
 const STORE_COLORS: Record<Store, string> = {
   'Hofer': 'bg-blue-600/20 text-blue-400 border-blue-500/30',
   'Lidl': 'bg-yellow-500/20 text-yellow-400 border-yellow-500/30',
   'Spar': 'bg-red-500/20 text-red-400 border-red-500/30',
+  'Penny': 'bg-red-600/20 text-red-400 border-red-600/30',
   'Sonstige': 'bg-gray-600/30 text-gray-400 border-gray-600/40',
 };
 
+const STORAGE_KEY = 'einkaufsliste_v2';
+
+// Führt zwei Listen zusammen: pro Artikel gewinnt die neuere Änderung
+function mergeItems(a: ShoppingItem[], b: ShoppingItem[]): ShoppingItem[] {
+  const map = new Map<number, ShoppingItem>();
+  for (const item of [...a, ...b]) {
+    const old = map.get(item.id);
+    if (!old || (item.updated || 0) > (old.updated || 0)) map.set(item.id, item);
+  }
+  return Array.from(map.values()).sort((x, y) => x.id - y.id);
+}
+
 export default function Home() {
-  const [items, setItems] = useState<ShoppingItem[]>([]);
+  const [allItems, setAllItems] = useState<ShoppingItem[]>([]);
+  const items = allItems.filter(item => !item.deleted);
   const [input, setInput] = useState('');
   const [priceInput, setPriceInput] = useState('');
   const [selectedStore, setSelectedStore] = useState<Store>('Sonstige');
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
 
-  useEffect(() => {
-    async function loadItems() {
-      try {
-        const res = await fetch('/api/shopping');
-        if (res.ok) {
-          const data = await res.json();
-          const currentItems = data || [];
-          setItems(currentItems);
-          
-          if (currentItems.length === 0) {
-            setIsFocusMode(false);
-          }
-        }
-      } catch (err) {
-        console.error("Fehler beim Laden:", err);
-      } finally {
-        setIsLoading(false);
-      }
-    }
-    loadItems();
-    const interval = setInterval(loadItems, 10000);
-    return () => clearInterval(interval);
-  }, []);
+  const [syncState, setSyncState] = useState<'sync' | 'ok' | 'local'>('sync');
+  const itemsRef = useRef<ShoppingItem[]>([]); // immer der aktuellste Stand
 
-  const saveToDatabase = async (newItems: ShoppingItem[]) => {
-    setItems(newItems);
+  // 1. Sofort am Gerät speichern (funktioniert auch ohne Empfang)
+  const storeLocal = (list: ShoppingItem[]) => {
+    itemsRef.current = list;
+    setAllItems(list);
     try {
-      await fetch('/api/shopping', {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+    } catch (err) {
+      console.error('Fehler beim Speichern am Gerät:', err);
+    }
+  };
+
+  // 2. Mit der Datenbank abgleichen, wenn Internet da ist
+  const sync = async () => {
+    try {
+      const res = await fetch('/api/shopping', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newItems),
+        body: JSON.stringify(itemsRef.current),
       });
+      if (!res.ok) throw new Error('Server-Fehler ' + res.status);
+      const data = await res.json();
+      if (!Array.isArray(data)) throw new Error('Ungültige Antwort');
+      storeLocal(mergeItems(itemsRef.current, data));
+      setSyncState('ok');
     } catch (err) {
-      console.error("Fehler beim Speichern:", err);
+      console.error('Abgleich nicht möglich:', err);
+      setSyncState('local');
     }
+  };
+
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+      if (Array.isArray(saved)) storeLocal(saved);
+    } catch (err) {
+      console.error('Fehler beim Laden:', err);
+    }
+    setIsLoading(false); // Liste sofort anzeigen, nicht auf das Internet warten
+    sync();
+    registerOffline();
+
+    const interval = setInterval(sync, 10000);
+    const onVisible = () => { if (document.visibilityState === 'visible') sync(); };
+    window.addEventListener('online', sync);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('online', sync);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+
+  // 3. Die App selbst am Gerät merken, damit sie ohne Empfang öffnet
+  const registerOffline = async () => {
+    if (!('serviceWorker' in navigator) || process.env.NODE_ENV !== 'production') return;
+    try {
+      await navigator.serviceWorker.register('/sw.js');
+      await navigator.serviceWorker.ready;
+      const cache = await caches.open('einkauf-v1');
+      const files = performance
+        .getEntriesByType('resource')
+        .map(e => e.name)
+        .filter(url => url.startsWith(location.origin + '/_next/'));
+      await Promise.all(['/', ...files].map(url => cache.add(url).catch(() => {})));
+    } catch (err) {
+      console.error('Offline-Modus nicht verfügbar:', err);
+    }
+  };
+
+  const saveItems = (list: ShoppingItem[]) => {
+    storeLocal(list);
+    sync();
+  };
+
+  // Ändert einen Artikel und merkt sich den Zeitpunkt
+  const updateItem = (id: number, change: (item: ShoppingItem) => Partial<ShoppingItem>) => {
+    saveItems(itemsRef.current.map(item =>
+      item.id === id ? { ...item, ...change(item), updated: Date.now() } : item
+    ));
   };
 
   const addItem = (e: React.FormEvent) => {
@@ -81,60 +144,41 @@ export default function Home() {
 
     const parsedPrice = parseFloat(priceInput.replace(',', '.')) || 0;
 
-    const newItems = [
-      ...items,
-      { id: Date.now(), text, quantity, price: parsedPrice, store: selectedStore, checked: false }
-    ];
-    saveToDatabase(newItems);
+    const now = Date.now();
+    saveItems([
+      ...itemsRef.current,
+      { id: now, text, quantity, price: parsedPrice, store: selectedStore, checked: false, updated: now }
+    ]);
     setInput('');
     setPriceInput('');
   };
 
   const toggleItem = (id: number) => {
-    const newItems = items.map(item =>
-      item.id === id ? { ...item, checked: !item.checked } : item
-    );
-    saveToDatabase(newItems);
+    updateItem(id, item => ({ checked: !item.checked }));
   };
 
   const changeQuantity = (id: number, delta: number, e: React.MouseEvent) => {
     e.stopPropagation();
-    const newItems = items.map(item => {
-      if (item.id === id) {
-        const newQty = item.quantity + delta;
-        return newQty > 0 ? { ...item, quantity: newQty } : item;
-      }
-      return item;
-    });
-    saveToDatabase(newItems);
+    updateItem(id, item => ({ quantity: Math.max(1, item.quantity + delta) }));
   };
 
   const cycleStore = (id: number, e: React.MouseEvent) => {
     e.stopPropagation();
-    const newItems = items.map(item => {
-      if (item.id === id) {
-        const currentIndex = STORES.indexOf(item.store);
-        const nextIndex = (currentIndex + 1) % STORES.length;
-        return { ...item, store: STORES[nextIndex] };
-      }
-      return item;
-    });
-    saveToDatabase(newItems);
+    updateItem(id, item => ({ store: STORES[(STORES.indexOf(item.store) + 1) % STORES.length] }));
   };
 
   const deleteItem = (id: number, e: React.MouseEvent) => {
     e.stopPropagation();
-    const newItems = items.filter(item => item.id !== id);
-    saveToDatabase(newItems);
+    updateItem(id, () => ({ deleted: true }));
   };
 
   const handleClearChecked = () => {
-    const confirmClear = window.confirm("Wollen Sie den Wagen leeren?");
-    if (confirmClear) {
-      const newItems = items.filter(item => !item.checked);
-      saveToDatabase(newItems);
-      setIsFocusMode(false);
-    }
+    if (!window.confirm('Wollen Sie den Wagen leeren?')) return;
+    const now = Date.now();
+    saveItems(itemsRef.current.map(item =>
+      item.checked && !item.deleted ? { ...item, deleted: true, updated: now } : item
+    ));
+    setIsFocusMode(false);
   };
 
   const activeItems = items.filter(item => !item.checked).sort((a, b) => STORES.indexOf(a.store) - STORES.indexOf(b.store));
@@ -159,6 +203,9 @@ export default function Home() {
             <span className="text-3xl">🛍️</span>
             <div>
               <h1 className="text-xl md:text-2xl font-black text-white tracking-wide">Meine Einkäufe</h1>
+              <p className="text-[11px] text-gray-500">
+                {syncState === 'ok' ? '☁️ Synchron' : syncState === 'sync' ? '🔄 Abgleich…' : '📱 Nur auf diesem Gerät gespeichert'}
+              </p>
               {totalSum > 0 && (
                 <p className="text-emerald-400 font-bold text-sm">Offene Prospekt-Angebote: {totalSum.toFixed(2)} €</p>
               )}
@@ -182,7 +229,7 @@ export default function Home() {
         {isLoading ? (
           <div className="flex-1 flex flex-col items-center justify-center text-gray-500 gap-2">
             <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>
-            <p className="text-xs">Synchronisiere mit iPad/iPhone...</p>
+            <p className="text-xs">Liste wird geladen...</p>
           </div>
         ) : (
           <>
@@ -241,7 +288,6 @@ export default function Home() {
                   Zu kaufen
                 </h2>
                 <div className="space-y-2.5">
-                  {/* FIX: Unterscheidung zwischen "Einkauf erledigt" (Party) und "Liste komplett neu/leer" (Klemmbrett) */}
                   {activeItems.length === 0 ? (
                     items.length > 0 ? (
                       <div className="text-center py-12 text-gray-500">
@@ -251,7 +297,7 @@ export default function Home() {
                     ) : (
                       <div className="text-center py-12 text-gray-600">
                         <span className="text-3xl block mb-1">📋</span>
-                        <p className="text-sm">List noch leer</p>
+                        <p className="text-sm">Liste noch leer</p>
                       </div>
                     )
                   ) : (
